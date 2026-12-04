@@ -6,13 +6,15 @@
   import { createVHSPass } from './lib/engine/VHSPass.js';
   import { PlayerController } from './lib/engine/PlayerController.js';
   import { AudioEngine } from './lib/engine/AudioEngine.js';
+  import { WorldStreamer } from './lib/engine/WorldStreamer.js';
   import { buildDreamscapeRoom } from './lib/levels/DreamscapeRoom.js';
+  import { buildActChunk } from './lib/levels/LiminalHall.js';
 
   let canvasEl;
   let isLocked = $state(false);
   let isZoomed = $state(false);
   let hoverPrompt = $state('');
-  let zoneTitle = $state('ZONE 01 // DREAMSCAPE ATRIUM');
+  let zoneTitle = $state('ACT I // DREAMSCAPE ATRIUM');
   let tapeClock = $state('00:00:00');
   let activeNote = $state(null);
   let toastMessage = $state('');
@@ -21,6 +23,7 @@
   let audioEngine = new AudioEngine();
   let controller = null;
   let currentLevel = null;
+  let streamer = null;
   let animFrameId = null;
 
   function showToast(msg) {
@@ -87,6 +90,30 @@
     };
     document.addEventListener('pointerlockchange', onLockChange);
 
+    const chunkCallbacks = {
+      onShowNote: (note) => {
+        document.exitPointerLock();
+        activeNote = note;
+      },
+      onToast: showToast,
+      onAdvanceChunk: (nextIdx) => {
+        loadChunkAt(nextIdx);
+      }
+    };
+
+    function loadChunkAt(targetIdx) {
+      if (!streamer) return;
+      if (targetIdx > 0 && targetIdx % 30 === 0 && streamer.actIndex < 3) {
+        streamer.actIndex += 1;
+        showToast(`ENTERING ${streamer.getActTitle()}`);
+      }
+      const nextState = streamer.setWindow(targetIdx, (idx, act, seed) =>
+        buildActChunk(scene, audioEngine, streamer, idx, act, seed, chunkCallbacks)
+      );
+      zoneTitle = nextState.zoneTitle;
+      controller.setWorldData(nextState);
+    }
+
     currentLevel = buildDreamscapeRoom(scene, audioEngine, {
       onShowNote: (note) => {
         document.exitPointerLock();
@@ -94,7 +121,13 @@
       },
       onToast: showToast,
       onLevelComplete: (nextZone) => {
-        showToast(`TRANSITIONING TO ${nextZone.toUpperCase()}... (Zone 02 module ready to wire!)`);
+        if (!streamer) {
+          streamer = new WorldStreamer(scene, camera, audioEngine, chunkCallbacks);
+        }
+        currentLevel?.dispose?.();
+        currentLevel = null;
+        loadChunkAt(0);
+        showToast(`UNSEALED // ${nextZone.toUpperCase()}`);
       }
     });
 
@@ -113,6 +146,7 @@
       tapeClock = formatTapeTime(elapsed);
       controller.update(dt, elapsed);
       currentLevel?.update?.(elapsed);
+      streamer?.update?.(elapsed);
       vhs.update(elapsed);
 
       composer.render();
@@ -123,6 +157,7 @@
       document.removeEventListener('pointerlockchange', onLockChange);
       cancelAnimationFrame(animFrameId);
       currentLevel?.dispose?.();
+      streamer?.dispose?.();
       renderer.dispose();
     };
   });
