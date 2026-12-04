@@ -18,10 +18,11 @@ export class WorldStreamer {
     this.seedBase = 1337;
     this.solvedPuzzles = new Set();
 
-    // ~70-degree total cone => half-angle ~35 deg => cos(35 deg) ≈ 0.819
-    this.coneCosThreshold = Math.cos(THREE.MathUtils.degToRad(35));
+    // ~90-degree total cone (45-deg half-angle) in world space to prevent edge popping
+    this.coneCosThreshold = Math.cos(THREE.MathUtils.degToRad(45));
     this._camForward = new THREE.Vector3();
     this._toObj = new THREE.Vector3();
+    this._objWorldPos = new THREE.Vector3();
   }
 
   loadSave() {
@@ -80,7 +81,6 @@ export class WorldStreamer {
     const minKeep = Math.max(0, this.currentChunkIndex - 1);
     const maxKeep = this.currentChunkIndex + 2;
 
-    // Remove chunks outside the active window
     for (const [idx, chunk] of this.chunks.entries()) {
       if (idx < minKeep || idx > maxKeep) {
         this.activeGroup.remove(chunk.group);
@@ -89,7 +89,6 @@ export class WorldStreamer {
       }
     }
 
-    // Create missing chunks inside the window
     const spawnCoords = [];
     for (let idx = minKeep; idx <= maxKeep; idx++) {
       if (!this.chunks.has(idx)) {
@@ -118,17 +117,19 @@ export class WorldStreamer {
     };
   }
 
-  // Culls meshes outside a ~70-degree camera cone while keeping nearby objects visible
+  // Culls distant meshes outside the camera's forward cone using world-space coordinates
   applyConeCulling() {
+    this.activeGroup.updateMatrixWorld(true);
     this.camera.getWorldDirection(this._camForward);
     const camPos = this.camera.position;
 
     for (const chunk of this.chunks.values()) {
       chunk.group.traverse((obj) => {
         if (!obj.isMesh || obj.userData?.noCull) return;
-        this._toObj.subVectors(obj.position, camPos);
+        obj.getWorldPosition(this._objWorldPos);
+        this._toObj.subVectors(this._objWorldPos, camPos);
         const dist = this._toObj.length();
-        if (dist < 3.5) {
+        if (dist < 7.5) {
           obj.visible = true;
           return;
         }
