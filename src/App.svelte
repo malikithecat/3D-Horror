@@ -10,11 +10,13 @@
 
   let canvasEl;
   let isLocked = $state(false);
+  let hasEntered = $state(false);
   let isZoomed = $state(false);
   let hoverPrompt = $state('');
   let zoneTitle = $state('YELLOWROOMS // ENDLESS MAZE');
   let tapeClock = $state('00:00:00');
   let toastMessage = $state('');
+  let fatalError = $state('');
   let knockStatic = $state(false);
   let darkWarning = $state('');
   let lightHud = $state('');
@@ -50,117 +52,155 @@
   }
 
   function handleStartOrResume() {
-    audioEngine.init();
-    controller?.lock();
+    hasEntered = true;
+    try {
+      audioEngine.init();
+    } catch (err) {
+      console.error(err);
+    }
+    try {
+      if (controller && typeof controller.lock === 'function') {
+        const res = controller.lock();
+        if (res && typeof res.catch === 'function') {
+          res.catch(() => {});
+        }
+      } else if (canvasEl && canvasEl.requestPointerLock) {
+        const res = canvasEl.requestPointerLock();
+        if (res && typeof res.catch === 'function') {
+          res.catch(() => {});
+        }
+      }
+    } catch (err) {
+      console.warn('Pointer lock fallback active:', err);
+    }
   }
 
   onMount(() => {
-    const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(72, 4 / 3, 0.1, 120);
+    let renderer = null;
+    let onLockChange = null;
+    let onPointerLockError = null;
+    let onKeyDown = null;
 
-    const renderer = new THREE.WebGLRenderer({
-      canvas: canvasEl,
-      antialias: false,
-      powerPreference: 'high-performance'
-    });
-    renderer.setSize(640, 480, false);
+    try {
+      const scene = new THREE.Scene();
+      const camera = new THREE.PerspectiveCamera(72, 4 / 3, 0.1, 120);
+      scene.add(camera);
 
-    const composer = new EffectComposer(renderer);
-    composer.setSize(640, 480);
-    composer.addPass(new RenderPass(scene, camera));
+      renderer = new THREE.WebGLRenderer({
+        canvas: canvasEl,
+        antialias: false,
+        powerPreference: 'high-performance'
+      });
+      renderer.setSize(640, 480, false);
 
-    const vhs = createVHSPass();
-    composer.addPass(vhs.pass);
+      const composer = new EffectComposer(renderer);
+      composer.setSize(640, 480);
+      composer.addPass(new RenderPass(scene, camera));
 
-    controller = new PlayerController(camera, canvasEl, audioEngine);
-    controller.onHoverChange = (interactData) => {
-      hoverPrompt = interactData ? interactData.prompt : '';
-    };
-    controller.onZoomChange = (zoomState) => {
-      isZoomed = zoomState;
-    };
-    controller.onInteract = (obj) => {
-      obj.userData?.interact?.onTrigger?.();
-    };
+      const vhs = createVHSPass();
+      composer.addPass(vhs.pass);
 
-    const onLockChange = () => {
-      isLocked = document.pointerLockElement === canvasEl;
-    };
-    document.addEventListener('pointerlockchange', onLockChange);
+      controller = new PlayerController(camera, canvasEl, audioEngine);
+      controller.onHoverChange = (interactData) => {
+        hoverPrompt = interactData ? interactData.prompt : '';
+      };
+      controller.onZoomChange = (zoomState) => {
+        isZoomed = zoomState;
+      };
+      controller.onInteract = (obj) => {
+        obj.userData?.interact?.onTrigger?.();
+      };
 
-    const onKeyDown = (e) => {
-      if (e.code === 'KeyF') {
-        currentLevel?.toggleFlashlight?.();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
+      onLockChange = () => {
+        const locked = document.pointerLockElement === canvasEl;
+        isLocked = locked;
+        if (locked) {
+          hasEntered = true;
+        }
+      };
+      onPointerLockError = () => {
+        hasEntered = true;
+        showToast('POINTER LOCK UNAVAILABLE — CLICK CANVAS OR USE KEYS');
+      };
+      document.addEventListener('pointerlockchange', onLockChange);
+      document.addEventListener('pointerlockerror', onPointerLockError);
 
-    currentLevel = buildYellowroomsMaze(scene, camera, audioEngine, {
-      onToast: showToast,
-      onFaintRespawn: (spawnPos) => {
-        triggerKnockStatic(2600);
-        // Wake up low on the floor briefly, then settle to standing eye height
-        controller.setWorldData({
-          spawn: { x: spawnPos.x, z: spawnPos.z, yaw: spawnPos.yaw },
-          colliders: currentLevel.colliders,
-          interactables: currentLevel.interactables
-        });
-        camera.position.y = 0.45;
-      },
-      onExitFound: () => {
-        triggerKnockStatic(1500);
-      },
-      onHudStatus: (st) => {
-        if (!st.hasFlashlight) {
-          lightHud = 'LIGHT: NONE (SEARCH MAZE)';
-        } else if (st.flashlightOn) {
-          lightHud = `FLASHLIGHT ON [${Math.ceil(st.flashlightLeft)}s]`;
-        } else if (st.flashlightCooldown > 0) {
-          lightHud = `COOLING [${Math.ceil(st.flashlightCooldown)}s]`;
-        } else {
-          lightHud = 'FLASHLIGHT READY [F]';
+      onKeyDown = (e) => {
+        if (e.code === 'KeyF') {
+          currentLevel?.toggleFlashlight?.();
+        }
+      };
+      window.addEventListener('keydown', onKeyDown);
+
+      currentLevel = buildYellowroomsMaze(scene, camera, audioEngine, {
+        onToast: showToast,
+        onFaintRespawn: (spawnPos) => {
+          triggerKnockStatic(2600);
+          controller.setWorldData({
+            spawn: { x: spawnPos.x, z: spawnPos.z, yaw: spawnPos.yaw },
+            colliders: currentLevel.colliders,
+            interactables: currentLevel.interactables
+          });
+          camera.position.y = 0.45;
+        },
+        onExitFound: () => {
+          triggerKnockStatic(1500);
+        },
+        onHudStatus: (st) => {
+          if (!st.hasFlashlight) {
+            lightHud = 'LIGHT: NONE (SEARCH MAZE)';
+          } else if (st.flashlightOn) {
+            lightHud = `FLASHLIGHT ON [${Math.ceil(st.flashlightLeft)}s]`;
+          } else if (st.flashlightCooldown > 0) {
+            lightHud = `COOLING [${Math.ceil(st.flashlightCooldown)}s]`;
+          } else {
+            lightHud = 'FLASHLIGHT READY [F]';
+          }
+
+          if (st.inDark && st.darkTimerLeft !== null) {
+            darkWarning = `DARKNESS // SEEK LIGHT (${st.darkTimerLeft.toFixed(1)}s)`;
+          } else {
+            darkWarning = '';
+          }
+        }
+      });
+
+      controller.setWorldData({
+        spawn: currentLevel.spawn,
+        colliders: currentLevel.colliders,
+        interactables: currentLevel.interactables
+      });
+
+      const clock = new THREE.Clock();
+      const animate = () => {
+        animFrameId = requestAnimationFrame(animate);
+        const dt = Math.min(clock.getDelta(), 0.05);
+        const elapsed = clock.elapsedTime;
+
+        tapeClock = formatTapeTime(elapsed);
+        controller.update(dt, elapsed);
+        currentLevel?.update?.(elapsed, dt);
+
+        if (camera.position.y < 1.6) {
+          camera.position.y = Math.min(1.65, camera.position.y + dt * 0.9);
         }
 
-        if (st.inDark && st.darkTimerLeft !== null) {
-          darkWarning = `DARKNESS // SEEK LIGHT (${st.darkTimerLeft.toFixed(1)}s)`;
-        } else {
-          darkWarning = '';
-        }
-      }
-    });
-
-    controller.setWorldData({
-      spawn: currentLevel.spawn,
-      colliders: currentLevel.colliders,
-      interactables: currentLevel.interactables
-    });
-
-    const clock = new THREE.Clock();
-    const animate = () => {
-      animFrameId = requestAnimationFrame(animate);
-      const dt = Math.min(clock.getDelta(), 0.05);
-      const elapsed = clock.elapsedTime;
-
-      tapeClock = formatTapeTime(elapsed);
-      controller.update(dt, elapsed);
-      currentLevel?.update?.(elapsed, dt);
-
-      // Smoothly rise from floor wake-up height back to normal eye height
-      if (camera.position.y < 1.6) {
-        camera.position.y = Math.min(1.65, camera.position.y + dt * 0.9);
-      }
-
-      vhs.update(elapsed);
-      composer.render();
-    };
-    animate();
+        vhs.update(elapsed);
+        composer.render();
+      };
+      animate();
+    } catch (err) {
+      console.error('Game init error:', err);
+      fatalError = err?.message || String(err);
+    }
 
     return () => {
-      document.removeEventListener('pointerlockchange', onLockChange);
-      window.removeEventListener('keydown', onKeyDown);
-      cancelAnimationFrame(animFrameId);
+      if (onLockChange) document.removeEventListener('pointerlockchange', onLockChange);
+      if (onPointerLockError) document.removeEventListener('pointerlockerror', onPointerLockError);
+      if (onKeyDown) window.removeEventListener('keydown', onKeyDown);
+      if (animFrameId) cancelAnimationFrame(animFrameId);
       currentLevel?.dispose?.();
-      renderer.dispose();
+      renderer?.dispose();
     };
   });
 
@@ -188,7 +228,11 @@
       </div>
 
       <div class="osd-center">
-        {#if isLocked}
+        {#if fatalError}
+          <div class="danger-banner">INIT ERROR: {fatalError}</div>
+        {/if}
+
+        {#if hasEntered || isLocked}
           <div class="reticle" class:active={!!hoverPrompt}></div>
           {#if hoverPrompt}
             <div class="interact-label">{hoverPrompt}</div>
@@ -210,7 +254,7 @@
       </div>
     </div>
 
-    {#if !isLocked}
+    {#if !hasEntered && !isLocked}
       <div class="overlay">
         <div class="panel">
           <h1>TAPE_01 // YELLOWROOMS</h1>
@@ -219,7 +263,7 @@
             E / Click Interact &nbsp;•&nbsp; One Shifting Exit &nbsp;•&nbsp; Find Light in Darkness
           </p>
           <button onclick={handleStartOrResume}>
-            {tapeClock === '00:00:00' ? '▶ INSERT TAPE' : '▶ RESUME RECORDING'}
+            ▶ INSERT TAPE
           </button>
         </div>
       </div>
