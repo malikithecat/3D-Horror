@@ -9,17 +9,16 @@
   import { buildYellowroomsMaze } from './lib/levels/YellowroomsMaze.js';
 
   let canvasEl;
-  let isLocked = $state(false);
-  let hasEntered = $state(false);
+  let showIntro = $state(true);
   let isZoomed = $state(false);
   let hoverPrompt = $state('');
   let zoneTitle = $state('YELLOWROOMS // ENDLESS MAZE');
   let tapeClock = $state('00:00:00');
   let toastMessage = $state('');
-  let fatalError = $state('');
+  let debugError = $state('');
   let knockStatic = $state(false);
   let darkWarning = $state('');
-  let lightHud = $state('');
+  let lightHud = $state('LIGHT: NONE (SEARCH MAZE)');
 
   let toastTimer = null;
   let wakeTimer = null;
@@ -51,39 +50,42 @@
     return `${hrs}:${mins}:${secs}`;
   }
 
-  function handleStartOrResume() {
-    hasEntered = true;
+  function handleStartGame() {
+    showIntro = false;
     try {
       audioEngine.init();
-    } catch (err) {
-      console.error(err);
+    } catch (e) {
+      console.error(e);
     }
     try {
-      if (controller && typeof controller.lock === 'function') {
-        const res = controller.lock();
-        if (res && typeof res.catch === 'function') {
-          res.catch(() => {});
-        }
-      } else if (canvasEl && canvasEl.requestPointerLock) {
-        const res = canvasEl.requestPointerLock();
-        if (res && typeof res.catch === 'function') {
-          res.catch(() => {});
+      if (canvasEl && canvasEl.requestPointerLock) {
+        const maybePromise = canvasEl.requestPointerLock();
+        if (maybePromise && typeof maybePromise.catch === 'function') {
+          maybePromise.catch(() => {});
         }
       }
-    } catch (err) {
-      console.warn('Pointer lock fallback active:', err);
+    } catch {
+      // Fallback WASD/key look works even without pointer lock
     }
   }
 
   onMount(() => {
     let renderer = null;
-    let onLockChange = null;
-    let onPointerLockError = null;
     let onKeyDown = null;
+    let onKeyUp = null;
+    let onMouseMove = null;
+    let onCanvasClick = null;
+
+    const keys = new Set();
+    let yaw = 0;
+    let pitch = 0;
+    let lastMouseX = null;
+    let lastMouseY = null;
 
     try {
       const scene = new THREE.Scene();
-      const camera = new THREE.PerspectiveCamera(72, 4 / 3, 0.1, 120);
+      const camera = new THREE.PerspectiveCamera(72, 4 / 3, 0.1, 140);
+      camera.rotation.order = 'YXZ';
       scene.add(camera);
 
       renderer = new THREE.WebGLRenderer({
@@ -100,48 +102,37 @@
       const vhs = createVHSPass();
       composer.addPass(vhs.pass);
 
-      controller = new PlayerController(camera, canvasEl, audioEngine);
-      controller.onHoverChange = (interactData) => {
-        hoverPrompt = interactData ? interactData.prompt : '';
-      };
-      controller.onZoomChange = (zoomState) => {
-        isZoomed = zoomState;
-      };
-      controller.onInteract = (obj) => {
-        obj.userData?.interact?.onTrigger?.();
-      };
-
-      onLockChange = () => {
-        const locked = document.pointerLockElement === canvasEl;
-        isLocked = locked;
-        if (locked) {
-          hasEntered = true;
+      try {
+        controller = new PlayerController(camera, canvasEl, audioEngine);
+        if (controller) {
+          controller.onHoverChange = (interactData) => {
+            hoverPrompt = interactData ? interactData.prompt : '';
+          };
+          controller.onZoomChange = (zoomState) => {
+            isZoomed = zoomState;
+          };
+          controller.onInteract = (obj) => {
+            obj.userData?.interact?.onTrigger?.();
+          };
         }
-      };
-      onPointerLockError = () => {
-        hasEntered = true;
-        showToast('POINTER LOCK UNAVAILABLE — CLICK CANVAS OR USE KEYS');
-      };
-      document.addEventListener('pointerlockchange', onLockChange);
-      document.addEventListener('pointerlockerror', onPointerLockError);
-
-      onKeyDown = (e) => {
-        if (e.code === 'KeyF') {
-          currentLevel?.toggleFlashlight?.();
-        }
-      };
-      window.addEventListener('keydown', onKeyDown);
+      } catch (ctrlErr) {
+        console.warn('PlayerController init fallback:', ctrlErr);
+        controller = null;
+      }
 
       currentLevel = buildYellowroomsMaze(scene, camera, audioEngine, {
         onToast: showToast,
         onFaintRespawn: (spawnPos) => {
           triggerKnockStatic(2600);
-          controller.setWorldData({
-            spawn: { x: spawnPos.x, z: spawnPos.z, yaw: spawnPos.yaw },
-            colliders: currentLevel.colliders,
-            interactables: currentLevel.interactables
-          });
-          camera.position.y = 0.45;
+          camera.position.set(spawnPos.x, 0.45, spawnPos.z);
+          yaw = spawnPos.yaw || 0;
+          if (controller && typeof controller.setWorldData === 'function') {
+            controller.setWorldData({
+              spawn: { x: spawnPos.x, z: spawnPos.z, yaw },
+              colliders: currentLevel.colliders,
+              interactables: currentLevel.interactables
+            });
+          }
         },
         onExitFound: () => {
           triggerKnockStatic(1500);
@@ -165,11 +156,95 @@
         }
       });
 
-      controller.setWorldData({
-        spawn: currentLevel.spawn,
-        colliders: currentLevel.colliders,
-        interactables: currentLevel.interactables
-      });
+      const spawn = currentLevel.spawn || { x: -65, z: -65, yaw: 0 };
+      camera.position.set(spawn.x, 1.65, spawn.z);
+      yaw = spawn.yaw || 0;
+
+      if (controller && typeof controller.setWorldData === 'function') {
+        controller.setWorldData({
+          spawn,
+          colliders: currentLevel.colliders,
+          interactables: currentLevel.interactables
+        });
+      }
+
+      const playerHalf = 0.45;
+      const canMoveTo = (nx, nz) => {
+        const colliders = currentLevel?.colliders || [];
+        for (let i = 0; i < colliders.length; i++) {
+          const b = colliders[i];
+          if (
+            nx + playerHalf > b.min.x &&
+            nx - playerHalf < b.max.x &&
+            nz + playerHalf > b.min.z &&
+            nz - playerHalf < b.max.z
+          ) {
+            return false;
+          }
+        }
+        return true;
+      };
+
+      const triggerNearbyInteract = () => {
+        const list = currentLevel?.interactables || [];
+        let best = null;
+        let bestDist = 3.2;
+        for (const obj of list) {
+          if (!obj.visible) continue;
+          const d = camera.position.distanceTo(obj.position);
+          if (d < bestDist) {
+            bestDist = d;
+            best = obj;
+          }
+        }
+        if (best?.userData?.interact) {
+          hoverPrompt = best.userData.interact.prompt || '';
+          best.userData.interact.onTrigger?.();
+        }
+      };
+
+      onKeyDown = (e) => {
+        keys.add(e.code);
+        if (e.code === 'KeyF') {
+          currentLevel?.toggleFlashlight?.();
+        }
+        if (e.code === 'KeyE') {
+          triggerNearbyInteract();
+        }
+      };
+      onKeyUp = (e) => {
+        keys.delete(e.code);
+      };
+
+      onMouseMove = (e) => {
+        if (showIntro) return;
+        if (document.pointerLockElement === canvasEl) {
+          yaw -= e.movementX * 0.0024;
+          pitch -= e.movementY * 0.0024;
+        } else if (e.buttons === 1 || lastMouseX !== null) {
+          if (lastMouseX !== null && lastMouseY !== null) {
+            yaw -= (e.clientX - lastMouseX) * 0.004;
+            pitch -= (e.clientY - lastMouseY) * 0.004;
+          }
+        }
+        lastMouseX = e.clientX;
+        lastMouseY = e.clientY;
+        pitch = Math.max(-1.35, Math.min(1.35, pitch));
+      };
+
+      onCanvasClick = () => {
+        if (showIntro) {
+          handleStartGame();
+          return;
+        }
+        audioEngine.init();
+        triggerNearbyInteract();
+      };
+
+      window.addEventListener('keydown', onKeyDown);
+      window.addEventListener('keyup', onKeyUp);
+      window.addEventListener('mousemove', onMouseMove);
+      canvasEl?.addEventListener('click', onCanvasClick);
 
       const clock = new THREE.Clock();
       const animate = () => {
@@ -178,7 +253,53 @@
         const elapsed = clock.elapsedTime;
 
         tapeClock = formatTapeTime(elapsed);
-        controller.update(dt, elapsed);
+
+        if (!showIntro) {
+          if (keys.has('ArrowLeft')) yaw += 1.8 * dt;
+          if (keys.has('ArrowRight')) yaw -= 1.8 * dt;
+
+          const speed = 4.2;
+          let moveForward = 0;
+          let moveRight = 0;
+          if (keys.has('KeyW') || keys.has('ArrowUp')) moveForward += 1;
+          if (keys.has('KeyS') || keys.has('ArrowDown')) moveForward -= 1;
+          if (keys.has('KeyD')) moveRight += 1;
+          if (keys.has('KeyA')) moveRight -= 1;
+
+          if (moveForward !== 0 || moveRight !== 0) {
+            const forwardX = -Math.sin(yaw);
+            const forwardZ = -Math.cos(yaw);
+            const rightX = Math.cos(yaw);
+            const rightZ = -Math.sin(yaw);
+
+            let dx = forwardX * moveForward + rightX * moveRight;
+            let dz = forwardZ * moveForward + rightZ * moveRight;
+            const len = Math.hypot(dx, dz) || 1;
+            dx = (dx / len) * speed * dt;
+            dz = (dz / len) * speed * dt;
+
+            if (canMoveTo(camera.position.x + dx, camera.position.z)) {
+              camera.position.x += dx;
+            }
+            if (canMoveTo(camera.position.x, camera.position.z + dz)) {
+              camera.position.z += dz;
+            }
+          }
+
+          camera.rotation.y = yaw;
+          camera.rotation.x = pitch;
+
+          // Update hover prompt for nearby interactables
+          let foundPrompt = '';
+          for (const obj of currentLevel?.interactables || []) {
+            if (obj.visible && camera.position.distanceTo(obj.position) < 3.2) {
+              foundPrompt = obj.userData?.interact?.prompt || '';
+              break;
+            }
+          }
+          hoverPrompt = foundPrompt;
+        }
+
         currentLevel?.update?.(elapsed, dt);
 
         if (camera.position.y < 1.6) {
@@ -190,14 +311,15 @@
       };
       animate();
     } catch (err) {
-      console.error('Game init error:', err);
-      fatalError = err?.message || String(err);
+      console.error('App error:', err);
+      debugError = err?.message || String(err);
     }
 
     return () => {
-      if (onLockChange) document.removeEventListener('pointerlockchange', onLockChange);
-      if (onPointerLockError) document.removeEventListener('pointerlockerror', onPointerLockError);
       if (onKeyDown) window.removeEventListener('keydown', onKeyDown);
+      if (onKeyUp) window.removeEventListener('keyup', onKeyUp);
+      if (onMouseMove) window.removeEventListener('mousemove', onMouseMove);
+      if (onCanvasClick) canvasEl?.removeEventListener('click', onCanvasClick);
       if (animFrameId) cancelAnimationFrame(animFrameId);
       currentLevel?.dispose?.();
       renderer?.dispose();
@@ -228,11 +350,11 @@
       </div>
 
       <div class="osd-center">
-        {#if fatalError}
-          <div class="danger-banner">INIT ERROR: {fatalError}</div>
+        {#if debugError}
+          <div class="danger-banner">ERROR: {debugError}</div>
         {/if}
 
-        {#if hasEntered || isLocked}
+        {#if !showIntro}
           <div class="reticle" class:active={!!hoverPrompt}></div>
           {#if hoverPrompt}
             <div class="interact-label">{hoverPrompt}</div>
@@ -254,15 +376,15 @@
       </div>
     </div>
 
-    {#if !hasEntered && !isLocked}
+    {#if showIntro}
       <div class="overlay">
         <div class="panel">
           <h1>TAPE_01 // YELLOWROOMS</h1>
           <p>
-            WASD Walk &nbsp;•&nbsp; Mouse Look &nbsp;•&nbsp; F Flashlight (45s On / 30s Cool)<br />
+            WASD Walk &nbsp;•&nbsp; Move Mouse to Look &nbsp;•&nbsp; F Flashlight (45s On / 30s Cool)<br />
             E / Click Interact &nbsp;•&nbsp; One Shifting Exit &nbsp;•&nbsp; Find Light in Darkness
           </p>
-          <button onclick={handleStartOrResume}>
+          <button type="button" onclick={handleStartGame}>
             ▶ INSERT TAPE
           </button>
         </div>
