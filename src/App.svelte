@@ -96,12 +96,21 @@
         activeNote = note;
       },
       onToast: showToast,
-      onAdvanceChunk: (nextIdx) => {
-        loadChunkAt(nextIdx);
+      onAdvanceChunk: (nextIdx, yawTwist = 0) => {
+        loadChunkAt(nextIdx, yawTwist);
       }
     };
 
-    function loadChunkAt(targetIdx) {
+    function applyYawTwist(yawTwist) {
+      if (!yawTwist) return;
+      if (typeof controller.yaw === 'number') {
+        controller.yaw += yawTwist;
+      } else {
+        camera.rotation.y += yawTwist;
+      }
+    }
+
+    function loadChunkAt(targetIdx, yawTwist = 0) {
       if (!streamer) return;
       if (targetIdx > 0 && targetIdx % 30 === 0 && streamer.actIndex < 3) {
         streamer.actIndex += 1;
@@ -112,6 +121,7 @@
       );
       zoneTitle = nextState.zoneTitle;
       controller.setWorldData(nextState);
+      applyYawTwist(yawTwist);
     }
 
     currentLevel = buildDreamscapeRoom(scene, audioEngine, {
@@ -126,7 +136,7 @@
         }
         currentLevel?.dispose?.();
         currentLevel = null;
-        loadChunkAt(0);
+        loadChunkAt(0, 0);
         showToast(`UNSEALED // ${nextZone.toUpperCase()}`);
       }
     });
