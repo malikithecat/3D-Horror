@@ -6,24 +6,24 @@
   import { createVHSPass } from './lib/engine/VHSPass.js';
   import { PlayerController } from './lib/engine/PlayerController.js';
   import { AudioEngine } from './lib/engine/AudioEngine.js';
-  import { WorldStreamer } from './lib/engine/WorldStreamer.js';
-  import { buildDreamscapeRoom } from './lib/levels/DreamscapeRoom.js';
-  import { buildActChunk } from './lib/levels/LiminalHall.js';
+  import { buildYellowroomsMaze } from './lib/levels/YellowroomsMaze.js';
 
   let canvasEl;
   let isLocked = $state(false);
   let isZoomed = $state(false);
   let hoverPrompt = $state('');
-  let zoneTitle = $state('ACT I // DREAMSCAPE ATRIUM');
+  let zoneTitle = $state('YELLOWROOMS // ENDLESS MAZE');
   let tapeClock = $state('00:00:00');
-  let activeNote = $state(null);
   let toastMessage = $state('');
+  let knockStatic = $state(false);
+  let darkWarning = $state('');
+  let lightHud = $state('');
 
   let toastTimer = null;
+  let wakeTimer = null;
   let audioEngine = new AudioEngine();
   let controller = null;
   let currentLevel = null;
-  let streamer = null;
   let animFrameId = null;
 
   function showToast(msg) {
@@ -34,6 +34,14 @@
     }, 4200);
   }
 
+  function triggerKnockStatic(durationMs = 2400) {
+    knockStatic = true;
+    clearTimeout(wakeTimer);
+    wakeTimer = setTimeout(() => {
+      knockStatic = false;
+    }, durationMs);
+  }
+
   function formatTapeTime(seconds) {
     const hrs = String(Math.floor(seconds / 3600)).padStart(2, '0');
     const mins = String(Math.floor((seconds % 3600) / 60)).padStart(2, '0');
@@ -42,21 +50,13 @@
   }
 
   function handleStartOrResume() {
-    if (activeNote) {
-      activeNote = null;
-    }
     audioEngine.init();
-    controller?.lock();
-  }
-
-  function closeNote() {
-    activeNote = null;
     controller?.lock();
   }
 
   onMount(() => {
     const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(72, 4 / 3, 0.1, 100);
+    const camera = new THREE.PerspectiveCamera(72, 4 / 3, 0.1, 120);
 
     const renderer = new THREE.WebGLRenderer({
       canvas: canvasEl,
@@ -64,8 +64,6 @@
       powerPreference: 'high-performance'
     });
     renderer.setSize(640, 480, false);
-    renderer.shadowMap.enabled = true;
-    renderer.shadowMap.type = THREE.BasicShadowMap;
 
     const composer = new EffectComposer(renderer);
     composer.setSize(640, 480);
@@ -90,54 +88,44 @@
     };
     document.addEventListener('pointerlockchange', onLockChange);
 
-    const chunkCallbacks = {
-      onShowNote: (note) => {
-        document.exitPointerLock();
-        activeNote = note;
-      },
-      onToast: showToast,
-      onAdvanceChunk: (nextIdx, yawTwist = 0) => {
-        loadChunkAt(nextIdx, yawTwist);
+    const onKeyDown = (e) => {
+      if (e.code === 'KeyF') {
+        currentLevel?.toggleFlashlight?.();
       }
     };
+    window.addEventListener('keydown', onKeyDown);
 
-    function applyYawTwist(yawTwist) {
-      if (!yawTwist) return;
-      if (typeof controller.yaw === 'number') {
-        controller.yaw += yawTwist;
-      } else {
-        camera.rotation.y += yawTwist;
-      }
-    }
-
-    function loadChunkAt(targetIdx, yawTwist = 0) {
-      if (!streamer) return;
-      if (targetIdx > 0 && targetIdx % 30 === 0 && streamer.actIndex < 3) {
-        streamer.actIndex += 1;
-        showToast(`ENTERING ${streamer.getActTitle()}`);
-      }
-      const nextState = streamer.setWindow(targetIdx, (idx, act, seed) =>
-        buildActChunk(scene, audioEngine, streamer, idx, act, seed, chunkCallbacks)
-      );
-      zoneTitle = nextState.zoneTitle;
-      controller.setWorldData(nextState);
-      applyYawTwist(yawTwist);
-    }
-
-    currentLevel = buildDreamscapeRoom(scene, audioEngine, {
-      onShowNote: (note) => {
-        document.exitPointerLock();
-        activeNote = note;
-      },
+    currentLevel = buildYellowroomsMaze(scene, camera, audioEngine, {
       onToast: showToast,
-      onLevelComplete: (nextZone) => {
-        if (!streamer) {
-          streamer = new WorldStreamer(scene, camera, audioEngine, chunkCallbacks);
+      onFaintRespawn: (spawnPos) => {
+        triggerKnockStatic(2600);
+        // Wake up low on the floor briefly, then settle to standing eye height
+        controller.setWorldData({
+          spawn: { x: spawnPos.x, z: spawnPos.z, yaw: spawnPos.yaw },
+          colliders: currentLevel.colliders,
+          interactables: currentLevel.interactables
+        });
+        camera.position.y = 0.45;
+      },
+      onExitFound: () => {
+        triggerKnockStatic(1500);
+      },
+      onHudStatus: (st) => {
+        if (!st.hasFlashlight) {
+          lightHud = 'LIGHT: NONE (SEARCH MAZE)';
+        } else if (st.flashlightOn) {
+          lightHud = `FLASHLIGHT ON [${Math.ceil(st.flashlightLeft)}s]`;
+        } else if (st.flashlightCooldown > 0) {
+          lightHud = `COOLING [${Math.ceil(st.flashlightCooldown)}s]`;
+        } else {
+          lightHud = 'FLASHLIGHT READY [F]';
         }
-        currentLevel?.dispose?.();
-        currentLevel = null;
-        loadChunkAt(0, 0);
-        showToast(`UNSEALED // ${nextZone.toUpperCase()}`);
+
+        if (st.inDark && st.darkTimerLeft !== null) {
+          darkWarning = `DARKNESS // SEEK LIGHT (${st.darkTimerLeft.toFixed(1)}s)`;
+        } else {
+          darkWarning = '';
+        }
       }
     });
 
@@ -155,31 +143,40 @@
 
       tapeClock = formatTapeTime(elapsed);
       controller.update(dt, elapsed);
-      currentLevel?.update?.(elapsed);
-      streamer?.update?.(elapsed);
-      vhs.update(elapsed);
+      currentLevel?.update?.(elapsed, dt);
 
+      // Smoothly rise from floor wake-up height back to normal eye height
+      if (camera.position.y < 1.6) {
+        camera.position.y = Math.min(1.65, camera.position.y + dt * 0.9);
+      }
+
+      vhs.update(elapsed);
       composer.render();
     };
     animate();
 
     return () => {
       document.removeEventListener('pointerlockchange', onLockChange);
+      window.removeEventListener('keydown', onKeyDown);
       cancelAnimationFrame(animFrameId);
       currentLevel?.dispose?.();
-      streamer?.dispose?.();
       renderer.dispose();
     };
   });
 
   onDestroy(() => {
     clearTimeout(toastTimer);
+    clearTimeout(wakeTimer);
   });
 </script>
 
 <main class="viewport">
-  <div class="crt-frame">
+  <div class="crt-frame" class:knock-glitch={knockStatic}>
     <canvas bind:this={canvasEl}></canvas>
+
+    {#if knockStatic}
+      <div class="vhs-knock-overlay"></div>
+    {/if}
 
     <div class="vhs-osd">
       <div class="osd-top">
@@ -187,15 +184,19 @@
           <span class="rec-dot"></span>
           <span>PLAY / REC</span>
         </div>
-        <div class="battery">BAT [■■■□]</div>
+        <div class="light-status">{lightHud}</div>
       </div>
 
       <div class="osd-center">
-        {#if isLocked && !activeNote}
+        {#if isLocked}
           <div class="reticle" class:active={!!hoverPrompt}></div>
           {#if hoverPrompt}
             <div class="interact-label">{hoverPrompt}</div>
           {/if}
+        {/if}
+
+        {#if darkWarning}
+          <div class="danger-banner">{darkWarning}</div>
         {/if}
 
         {#if toastMessage}
@@ -209,24 +210,17 @@
       </div>
     </div>
 
-    {#if !isLocked && !activeNote}
+    {#if !isLocked}
       <div class="overlay">
         <div class="panel">
-          <h1>TAPE_01 // LIMINAL ARCHIVE</h1>
-          <p>WASD to Walk &nbsp;•&nbsp; Mouse to Look &nbsp;•&nbsp; Right-Click to Zoom &nbsp;•&nbsp; E / Click to Interact</p>
+          <h1>TAPE_01 // YELLOWROOMS</h1>
+          <p>
+            WASD Walk &nbsp;•&nbsp; Mouse Look &nbsp;•&nbsp; F Flashlight (45s On / 30s Cool)<br />
+            E / Click Interact &nbsp;•&nbsp; One Shifting Exit &nbsp;•&nbsp; Find Light in Darkness
+          </p>
           <button onclick={handleStartOrResume}>
             {tapeClock === '00:00:00' ? '▶ INSERT TAPE' : '▶ RESUME RECORDING'}
           </button>
-        </div>
-      </div>
-    {/if}
-
-    {#if activeNote}
-      <div class="overlay">
-        <div class="note-card">
-          <div class="note-header">{activeNote.title}</div>
-          <p class="note-body">{activeNote.body}</p>
-          <button onclick={closeNote}>[ PUT DOWN ]</button>
         </div>
       </div>
     {/if}
@@ -259,6 +253,41 @@
     overflow: hidden;
   }
 
+  .crt-frame.knock-glitch {
+    animation: vhs-knock 0.14s infinite;
+    filter: contrast(1.45) saturate(1.3);
+  }
+
+  @keyframes vhs-knock {
+    0% { transform: translate(-6px, 3px) skewX(-2deg); }
+    25% { transform: translate(7px, -4px) skewX(3deg); }
+    50% { transform: translate(-4px, -2px) skewX(-1deg); }
+    75% { transform: translate(5px, 4px) skewX(2deg); }
+    100% { transform: translate(0, 0) skewX(0deg); }
+  }
+
+  .vhs-knock-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 6;
+    pointer-events: none;
+    background:
+      repeating-linear-gradient(
+        0deg,
+        rgba(255, 255, 255, 0.18) 0px,
+        rgba(255, 255, 255, 0.18) 2px,
+        rgba(0, 0, 0, 0.55) 2px,
+        rgba(0, 0, 0, 0.55) 5px
+      );
+    mix-blend-mode: screen;
+    animation: static-roll 0.18s steps(2) infinite;
+  }
+
+  @keyframes static-roll {
+    0% { background-position: 0 0; }
+    100% { background-position: 0 28px; }
+  }
+
   canvas {
     width: 100%;
     height: 100%;
@@ -269,6 +298,7 @@
   .vhs-osd {
     position: absolute;
     inset: 0;
+    z-index: 7;
     padding: 24px 30px;
     display: flex;
     flex-direction: column;
@@ -277,7 +307,7 @@
     color: rgba(245, 245, 240, 0.88);
     text-shadow: 2px 2px 0 rgba(0, 0, 0, 0.85);
     letter-spacing: 0.08em;
-    font-size: 15px;
+    font-size: 14px;
   }
 
   .osd-top,
@@ -322,7 +352,6 @@
     height: 6px;
     border: 1px solid rgba(255, 255, 255, 0.45);
     border-radius: 50%;
-    transition: transform 0.12s ease, border-color 0.12s ease;
   }
 
   .reticle.active {
@@ -332,20 +361,30 @@
   }
 
   .interact-label {
-    background: rgba(0, 0, 0, 0.65);
+    background: rgba(0, 0, 0, 0.72);
     padding: 4px 10px;
     font-size: 13px;
     border: 1px solid rgba(255, 255, 255, 0.25);
   }
 
+  .danger-banner {
+    position: absolute;
+    top: -90px;
+    background: rgba(90, 10, 10, 0.85);
+    border: 1px solid #ff6b6b;
+    padding: 6px 14px;
+    font-size: 13px;
+    color: #ffd6d6;
+  }
+
   .toast-banner {
     position: absolute;
     top: 70px;
-    background: rgba(10, 10, 12, 0.78);
+    background: rgba(10, 10, 12, 0.82);
     border-left: 3px solid #ffe89e;
     padding: 8px 14px;
     font-size: 13px;
-    max-width: 80%;
+    max-width: 82%;
     text-align: center;
   }
 
@@ -359,12 +398,11 @@
     z-index: 10;
   }
 
-  .panel,
-  .note-card {
+  .panel {
     background: rgba(14, 14, 18, 0.92);
     border: 1px solid rgba(255, 255, 255, 0.25);
     padding: 28px 34px;
-    max-width: 460px;
+    max-width: 480px;
     text-align: center;
     color: #f0efe9;
   }
@@ -377,30 +415,9 @@
 
   .panel p {
     font-size: 13px;
-    line-height: 1.6;
+    line-height: 1.65;
     color: #b8b6ad;
     margin-bottom: 22px;
-  }
-
-  .note-card {
-    text-align: left;
-    background: #ebe3d0;
-    color: #24201a;
-    border: 2px solid #8c7d65;
-  }
-
-  .note-header {
-    font-weight: bold;
-    border-bottom: 1px solid #8c7d65;
-    padding-bottom: 8px;
-    margin-bottom: 14px;
-    font-size: 14px;
-  }
-
-  .note-body {
-    font-size: 14px;
-    line-height: 1.65;
-    margin-bottom: 20px;
   }
 
   button {
