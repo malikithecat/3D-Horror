@@ -4,26 +4,26 @@
   import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
   import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
   import { createVHSPass } from './lib/engine/VHSPass.js';
-  import { PlayerController } from './lib/engine/PlayerController.js';
   import { AudioEngine } from './lib/engine/AudioEngine.js';
+  import { buildSkateboardIntro } from './lib/levels/SkateboardIntro.js';
   import { buildYellowroomsMaze } from './lib/levels/YellowroomsMaze.js';
 
   let canvasEl;
-  let showIntro = $state(true);
-  let isZoomed = $state(false);
+  let showIntroOverlay = $state(true);
+  let phase = $state('waiting'); // 'waiting' | 'skate_intro' | 'yellowrooms'
   let hoverPrompt = $state('');
-  let zoneTitle = $state('YELLOWROOMS // ENDLESS MAZE');
+  let zoneTitle = $state('SUBURBAN ST // CAMCORDER');
   let tapeClock = $state('00:00:00');
   let toastMessage = $state('');
   let debugError = $state('');
   let knockStatic = $state(false);
   let darkWarning = $state('');
-  let lightHud = $state('LIGHT: NONE (SEARCH MAZE)');
+  let lightHud = $state('');
 
   let toastTimer = null;
   let wakeTimer = null;
   let audioEngine = new AudioEngine();
-  let controller = null;
+  let introScene = null;
   let currentLevel = null;
   let animFrameId = null;
 
@@ -50,23 +50,16 @@
     return `${hrs}:${mins}:${secs}`;
   }
 
+  let startSkateCallback = null;
+
   function handleStartGame() {
-    showIntro = false;
+    showIntroOverlay = false;
     try {
       audioEngine.init();
     } catch (e) {
       console.error(e);
     }
-    try {
-      if (canvasEl && canvasEl.requestPointerLock) {
-        const maybePromise = canvasEl.requestPointerLock();
-        if (maybePromise && typeof maybePromise.catch === 'function') {
-          maybePromise.catch(() => {});
-        }
-      }
-    } catch {
-      // Fallback WASD/key look works even without pointer lock
-    }
+    startSkateCallback?.();
   }
 
   onMount(() => {
@@ -81,10 +74,11 @@
     let pitch = 0;
     let lastMouseX = null;
     let lastMouseY = null;
+    let liftingCamcorder = false;
 
     try {
       const scene = new THREE.Scene();
-      const camera = new THREE.PerspectiveCamera(72, 4 / 3, 0.1, 140);
+      const camera = new THREE.PerspectiveCamera(72, 4 / 3, 0.1, 160);
       camera.rotation.order = 'YXZ';
       scene.add(camera);
 
@@ -102,71 +96,76 @@
       const vhs = createVHSPass();
       composer.addPass(vhs.pass);
 
-      try {
-        controller = new PlayerController(camera, canvasEl, audioEngine);
-        if (controller) {
-          controller.onHoverChange = (interactData) => {
-            hoverPrompt = interactData ? interactData.prompt : '';
-          };
-          controller.onZoomChange = (zoomState) => {
-            isZoomed = zoomState;
-          };
-          controller.onInteract = (obj) => {
-            obj.userData?.interact?.onTrigger?.();
-          };
-        }
-      } catch (ctrlErr) {
-        console.warn('PlayerController init fallback:', ctrlErr);
-        controller = null;
-      }
+      const enterYellowrooms = () => {
+        introScene?.dispose?.();
+        introScene = null;
 
-      currentLevel = buildYellowroomsMaze(scene, camera, audioEngine, {
-        onToast: showToast,
-        onFaintRespawn: (spawnPos) => {
-          triggerKnockStatic(2600);
-          camera.position.set(spawnPos.x, 0.45, spawnPos.z);
-          yaw = spawnPos.yaw || 0;
-          if (controller && typeof controller.setWorldData === 'function') {
-            controller.setWorldData({
-              spawn: { x: spawnPos.x, z: spawnPos.z, yaw },
-              colliders: currentLevel.colliders,
-              interactables: currentLevel.interactables
-            });
+        zoneTitle = 'YELLOWROOMS // ENDLESS MAZE';
+        lightHud = 'LIGHT: NONE (SEARCH MAZE)';
+        phase = 'yellowrooms';
+        liftingCamcorder = true;
+        triggerKnockStatic(1600);
+
+        currentLevel = buildYellowroomsMaze(scene, camera, audioEngine, {
+          onToast: showToast,
+          onFaintRespawn: (spawnPos) => {
+            triggerKnockStatic(2600);
+            camera.position.set(spawnPos.x, 0.42, spawnPos.z);
+            yaw = spawnPos.yaw || 0;
+            pitch = 0;
+            liftingCamcorder = true;
+          },
+          onExitFound: () => {
+            triggerKnockStatic(1500);
+          },
+          onHudStatus: (st) => {
+            if (!st.hasFlashlight) {
+              lightHud = 'LIGHT: NONE (SEARCH MAZE)';
+            } else if (st.flashlightOn) {
+              lightHud = `FLASHLIGHT ON [${Math.ceil(st.flashlightLeft)}s]`;
+            } else if (st.flashlightCooldown > 0) {
+              lightHud = `COOLING [${Math.ceil(st.flashlightCooldown)}s]`;
+            } else {
+              lightHud = 'FLASHLIGHT READY [F]';
+            }
+
+            if (st.inDark && st.darkTimerLeft !== null) {
+              darkWarning = `DARKNESS // SEEK LIGHT (${st.darkTimerLeft.toFixed(1)}s)`;
+            } else {
+              darkWarning = '';
+            }
           }
-        },
-        onExitFound: () => {
-          triggerKnockStatic(1500);
-        },
-        onHudStatus: (st) => {
-          if (!st.hasFlashlight) {
-            lightHud = 'LIGHT: NONE (SEARCH MAZE)';
-          } else if (st.flashlightOn) {
-            lightHud = `FLASHLIGHT ON [${Math.ceil(st.flashlightLeft)}s]`;
-          } else if (st.flashlightCooldown > 0) {
-            lightHud = `COOLING [${Math.ceil(st.flashlightCooldown)}s]`;
-          } else {
-            lightHud = 'FLASHLIGHT READY [F]';
-          }
-
-          if (st.inDark && st.darkTimerLeft !== null) {
-            darkWarning = `DARKNESS // SEEK LIGHT (${st.darkTimerLeft.toFixed(1)}s)`;
-          } else {
-            darkWarning = '';
-          }
-        }
-      });
-
-      const spawn = currentLevel.spawn || { x: -65, z: -65, yaw: 0 };
-      camera.position.set(spawn.x, 1.65, spawn.z);
-      yaw = spawn.yaw || 0;
-
-      if (controller && typeof controller.setWorldData === 'function') {
-        controller.setWorldData({
-          spawn,
-          colliders: currentLevel.colliders,
-          interactables: currentLevel.interactables
         });
-      }
+
+        const spawn = currentLevel.spawn || { x: -65, z: -65, yaw: 0 };
+        // Start low on the damp yellow carpet and lift the camcorder back up
+        camera.position.set(spawn.x, 0.35, spawn.z);
+        yaw = spawn.yaw || 0;
+        pitch = -0.25;
+        camera.rotation.set(pitch, yaw, 0);
+
+        try {
+          if (canvasEl && canvasEl.requestPointerLock) {
+            const p = canvasEl.requestPointerLock();
+            if (p && typeof p.catch === 'function') p.catch(() => {});
+          }
+        } catch {
+          // Fallback mouse look still works
+        }
+      };
+
+      startSkateCallback = () => {
+        phase = 'skate_intro';
+        zoneTitle = 'OAKWOOD AVE // 02:41 PM';
+        introScene = buildSkateboardIntro(scene, camera, audioEngine, {
+          onKnockStatic: (active) => {
+            if (active) triggerKnockStatic(2800);
+          },
+          onIntroComplete: () => {
+            enterYellowrooms();
+          }
+        });
+      };
 
       const playerHalf = 0.45;
       const canMoveTo = (nx, nz) => {
@@ -205,11 +204,9 @@
 
       onKeyDown = (e) => {
         keys.add(e.code);
-        if (e.code === 'KeyF') {
-          currentLevel?.toggleFlashlight?.();
-        }
-        if (e.code === 'KeyE') {
-          triggerNearbyInteract();
+        if (phase === 'yellowrooms') {
+          if (e.code === 'KeyF') currentLevel?.toggleFlashlight?.();
+          if (e.code === 'KeyE') triggerNearbyInteract();
         }
       };
       onKeyUp = (e) => {
@@ -217,15 +214,13 @@
       };
 
       onMouseMove = (e) => {
-        if (showIntro) return;
+        if (phase !== 'yellowrooms') return;
         if (document.pointerLockElement === canvasEl) {
           yaw -= e.movementX * 0.0024;
           pitch -= e.movementY * 0.0024;
-        } else if (e.buttons === 1 || lastMouseX !== null) {
-          if (lastMouseX !== null && lastMouseY !== null) {
-            yaw -= (e.clientX - lastMouseX) * 0.004;
-            pitch -= (e.clientY - lastMouseY) * 0.004;
-          }
+        } else if (lastMouseX !== null && lastMouseY !== null) {
+          yaw -= (e.clientX - lastMouseX) * 0.004;
+          pitch -= (e.clientY - lastMouseY) * 0.004;
         }
         lastMouseX = e.clientX;
         lastMouseY = e.clientY;
@@ -233,12 +228,18 @@
       };
 
       onCanvasClick = () => {
-        if (showIntro) {
+        if (showIntroOverlay) {
           handleStartGame();
           return;
         }
         audioEngine.init();
-        triggerNearbyInteract();
+        if (phase === 'yellowrooms') {
+          if (document.pointerLockElement !== canvasEl && canvasEl?.requestPointerLock) {
+            const p = canvasEl.requestPointerLock();
+            if (p && typeof p.catch === 'function') p.catch(() => {});
+          }
+          triggerNearbyInteract();
+        }
       };
 
       window.addEventListener('keydown', onKeyDown);
@@ -254,7 +255,9 @@
 
         tapeClock = formatTapeTime(elapsed);
 
-        if (!showIntro) {
+        if (phase === 'skate_intro') {
+          introScene?.update?.(dt);
+        } else if (phase === 'yellowrooms') {
           if (keys.has('ArrowLeft')) yaw += 1.8 * dt;
           if (keys.has('ArrowRight')) yaw -= 1.8 * dt;
 
@@ -286,10 +289,19 @@
             }
           }
 
+          // Lift camcorder smoothly off the carpet when waking up
+          if (liftingCamcorder || camera.position.y < 1.64) {
+            camera.position.y = Math.min(1.65, camera.position.y + dt * 0.75);
+            pitch += (0 - pitch) * Math.min(1, dt * 3.0);
+            if (camera.position.y >= 1.64) {
+              liftingCamcorder = false;
+            }
+          }
+
           camera.rotation.y = yaw;
           camera.rotation.x = pitch;
+          camera.rotation.z *= 0.85;
 
-          // Update hover prompt for nearby interactables
           let foundPrompt = '';
           for (const obj of currentLevel?.interactables || []) {
             if (obj.visible && camera.position.distanceTo(obj.position) < 3.2) {
@@ -298,12 +310,8 @@
             }
           }
           hoverPrompt = foundPrompt;
-        }
 
-        currentLevel?.update?.(elapsed, dt);
-
-        if (camera.position.y < 1.6) {
-          camera.position.y = Math.min(1.65, camera.position.y + dt * 0.9);
+          currentLevel?.update?.(elapsed, dt);
         }
 
         vhs.update(elapsed);
@@ -321,6 +329,7 @@
       if (onMouseMove) window.removeEventListener('mousemove', onMouseMove);
       if (onCanvasClick) canvasEl?.removeEventListener('click', onCanvasClick);
       if (animFrameId) cancelAnimationFrame(animFrameId);
+      introScene?.dispose?.();
       currentLevel?.dispose?.();
       renderer?.dispose();
     };
@@ -354,7 +363,7 @@
           <div class="danger-banner">ERROR: {debugError}</div>
         {/if}
 
-        {#if !showIntro}
+        {#if phase === 'yellowrooms'}
           <div class="reticle" class:active={!!hoverPrompt}></div>
           {#if hoverPrompt}
             <div class="interact-label">{hoverPrompt}</div>
@@ -371,18 +380,18 @@
       </div>
 
       <div class="osd-bottom">
-        <div class="zone-tag">{zoneTitle} {isZoomed ? '// ZOOM 2.0X' : ''}</div>
+        <div class="zone-tag">{zoneTitle}</div>
         <div class="timecode">SLP &nbsp; {tapeClock}</div>
       </div>
     </div>
 
-    {#if showIntro}
+    {#if showIntroOverlay}
       <div class="overlay">
         <div class="panel">
-          <h1>TAPE_01 // YELLOWROOMS</h1>
+          <h1>TAPE_01 // FOUND FOOTAGE</h1>
           <p>
-            WASD Walk &nbsp;•&nbsp; Move Mouse to Look &nbsp;•&nbsp; F Flashlight (45s On / 30s Cool)<br />
-            E / Click Interact &nbsp;•&nbsp; One Shifting Exit &nbsp;•&nbsp; Find Light in Darkness
+            WASD Walk &nbsp;•&nbsp; Mouse Look &nbsp;•&nbsp; F Flashlight (45s On / 30s Cool)<br />
+            E / Click Interact &nbsp;•&nbsp; One Shifting Exit &nbsp;•&nbsp; Stay Out of the Dark
           </p>
           <button type="button" onclick={handleStartGame}>
             ▶ INSERT TAPE
