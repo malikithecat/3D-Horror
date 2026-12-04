@@ -7,6 +7,12 @@ export class AudioEngine {
     this.droneGain = null;
     this.whisperGain = null;
     this.whisperFilter = null;
+
+    // Street & skateboard ambient nodes
+    this.cityGain = null;
+    this.skateGain = null;
+    this.skateFilter = null;
+
     this.initialized = false;
   }
 
@@ -26,7 +32,7 @@ export class AudioEngine {
     this.master.gain.value = 0.65;
     this.master.connect(this.ctx.destination);
 
-    // Continuous low 60Hz-ish fluorescent/bass drone for shadowed corners
+    // Continuous low 60Hz fluorescent/bass drone for shadowed corners
     this.droneGain = this.ctx.createGain();
     this.droneGain.gain.value = 0.0;
 
@@ -50,16 +56,16 @@ export class AudioEngine {
     this.droneOsc.start();
     this.droneSub.start();
 
-    // Multivoice formant-filtered noise bed for whispers
+    // Shared looping noise buffer for whispers, city traffic, and skateboard wheels
     const bufferSize = this.ctx.sampleRate * 3;
     const noiseBuffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
     const data = noiseBuffer.getChannelData(0);
     for (let i = 0; i < bufferSize; i++) {
-      // Modulated breathy noise bursts
       const env = 0.35 + 0.65 * Math.abs(Math.sin(i * 0.0017) * Math.cos(i * 0.0041));
       data[i] = (Math.random() * 2 - 1) * env;
     }
 
+    // Multivoice formant-filtered noise bed for whispers
     const whisperSrc = this.ctx.createBufferSource();
     whisperSrc.buffer = noiseBuffer;
     whisperSrc.loop = true;
@@ -84,7 +90,151 @@ export class AudioEngine {
     this.whisperGain.connect(this.master);
     whisperSrc.start();
 
+    // Distant city traffic rumble bed (for street intro)
+    const citySrc = this.ctx.createBufferSource();
+    citySrc.buffer = noiseBuffer;
+    citySrc.loop = true;
+
+    const cityFilter = this.ctx.createBiquadFilter();
+    cityFilter.type = 'lowpass';
+    cityFilter.frequency.value = 240;
+
+    this.cityGain = this.ctx.createGain();
+    this.cityGain.gain.value = 0.0;
+
+    citySrc.connect(cityFilter);
+    cityFilter.connect(this.cityGain);
+    this.cityGain.connect(this.master);
+    citySrc.start();
+
+    // Skateboard urethane wheels rolling on asphalt
+    const skateSrc = this.ctx.createBufferSource();
+    skateSrc.buffer = noiseBuffer;
+    skateSrc.loop = true;
+
+    this.skateFilter = this.ctx.createBiquadFilter();
+    this.skateFilter.type = 'bandpass';
+    this.skateFilter.frequency.value = 320;
+    this.skateFilter.Q.value = 1.6;
+
+    this.skateGain = this.ctx.createGain();
+    this.skateGain.gain.value = 0.0;
+
+    skateSrc.connect(this.skateFilter);
+    this.skateFilter.connect(this.skateGain);
+    this.skateGain.connect(this.master);
+    skateSrc.start();
+
     this.initialized = true;
+  }
+
+  setCityAmbience(level) {
+    if (!this.ctx || !this.cityGain) return;
+    const clamped = Math.max(0, Math.min(1, level));
+    this.cityGain.gain.setTargetAtTime(clamped * 0.22, this.ctx.currentTime, 0.15);
+  }
+
+  playDistantCarPass() {
+    if (!this.ctx || !this.master) return;
+    const now = this.ctx.currentTime;
+    const dur = 2.6;
+
+    const len = Math.floor(this.ctx.sampleRate * dur);
+    const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    const ch = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      const t = i / len;
+      const env = Math.sin(t * Math.PI);
+      ch[i] = (Math.random() * 2 - 1) * env;
+    }
+
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    // Subtle Doppler pitch sweep of a distant passing car
+    filter.frequency.setValueAtTime(290, now);
+    filter.frequency.linearRampToValueAtTime(420, now + dur * 0.45);
+    filter.frequency.exponentialRampToValueAtTime(175, now + dur);
+    filter.Q.value = 2.2;
+
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.09, now + dur * 0.48);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(this.master);
+    src.start(now);
+  }
+
+  setSkateRoll(active, speedFactor = 1.0) {
+    if (!this.ctx || !this.skateGain || !this.skateFilter) return;
+    const now = this.ctx.currentTime;
+    this.skateGain.gain.setTargetAtTime(active ? 0.22 * speedFactor : 0.0, now, 0.05);
+    this.skateFilter.frequency.setTargetAtTime(260 + speedFactor * 160, now, 0.06);
+  }
+
+  playSkateJump() {
+    if (!this.ctx || !this.master) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(190, now);
+    osc.frequency.exponentialRampToValueAtTime(75, now + 0.09);
+
+    gain.gain.setValueAtTime(0.32, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+
+    osc.connect(gain);
+    gain.connect(this.master);
+    osc.start(now);
+    osc.stop(now + 0.11);
+  }
+
+  playCameraSmack(intensity = 1.0) {
+    if (!this.ctx || !this.master) return;
+    const now = this.ctx.currentTime;
+
+    // Low body thud
+    const osc = this.ctx.createOscillator();
+    const oscGain = this.ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(145 + Math.random() * 45, now);
+    osc.frequency.exponentialRampToValueAtTime(32, now + 0.18);
+    oscGain.gain.setValueAtTime(0.48 * intensity, now);
+    oscGain.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
+    osc.connect(oscGain);
+    oscGain.connect(this.master);
+    osc.start(now);
+    osc.stop(now + 0.22);
+
+    // Plastic camcorder shell clatter burst
+    const len = Math.floor(this.ctx.sampleRate * 0.12);
+    const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    const ch = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      ch[i] = (Math.random() * 2 - 1) * Math.exp(-(i / len) * 6.5);
+    }
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.value = 1150 + Math.random() * 500;
+    bp.Q.value = 2.0;
+
+    const clatterGain = this.ctx.createGain();
+    clatterGain.gain.setValueAtTime(0.38 * intensity, now);
+    clatterGain.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+
+    src.connect(bp);
+    bp.connect(clatterGain);
+    clatterGain.connect(this.master);
+    src.start(now);
   }
 
   // Squelching damp-carpet footstep
